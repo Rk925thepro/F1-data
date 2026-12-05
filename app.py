@@ -1,9 +1,9 @@
 import streamlit as st
 import requests
 import pandas as pd
-import plotly.express as px
+import re
 
-st.set_page_config(page_title="F1 Single Lap Telemetry & Maps", layout="wide")
+st.set_page_config(page_title="F1 OpenF1 Q&A Agent", layout="centered")
 BASE_URL = "https://api.openf1.org/v1"
 
 @st.cache_data(ttl=3600)
@@ -15,150 +15,181 @@ def get_data(endpoint, params=None):
             return pd.DataFrame(data)
     return pd.DataFrame()
 
-st.title("🏎️ F1 OpenF1 Single-Lap Analyzer")
+def format_lap_time(seconds):
+    if pd.isna(seconds):
+        return "N/A"
+    mins = int(seconds // 60)
+    secs = seconds % 60
+    return f"{mins}:{secs:06.3f}" if mins > 0 else f"{secs:.3f}s"
 
-# --- SIDEBAR CONFIGURATION ---
-selected_year = st.sidebar.selectbox("Year", [2026, 2025, 2024, 2023], index=1)
-meetings_df = get_data("meetings", {"year": selected_year})
+def parse_and_answer(query):
+    q = query.lower()
 
-if not meetings_df.empty:
-    meeting_options = {f"{row.get('meeting_name', 'Grand Prix')} - {row.get('location', '')}": row["meeting_key"] for _, row in meetings_df.iterrows()}
-    selected_meeting_name = st.sidebar.selectbox("Grand Prix", list(meeting_options.keys()))
-    meeting_key = meeting_options[selected_meeting_name]
+    # 1. Extract Year (defaults to 2025 if not specified)
+    year_match = re.search(r"\b(2023|2024|2025|2026)\b", q)
+    year = int(year_match.group(1)) if year_match else 2025
 
-    sessions_df = get_data("sessions", {"meeting_key": meeting_key})
-    if not sessions_df.empty:
-        session_options = {row["session_name"]: row["session_key"] for _, row in sessions_df.iterrows()}
-        selected_session_name = st.sidebar.selectbox("Session Type", list(session_options.keys()))
-        session_key = session_options[selected_session_name]
+    # 2. Match Grand Prix / Meeting
+    meetings_df = get_data("meetings", {"year": year})
+    if meetings_df.empty:
+        return f"I couldn't find any F1 race data for {year}.", None
 
-        # --- EXPORT ALL LAPS CSV ---
-        st.sidebar.markdown("---")
-        st.sidebar.subheader("📥 Export Session Data")
+    matched_meeting = None
+    for _, row in meetings_df.iterrows():
+        m_name = str(row.get("meeting_name", "")).lower()
+        loc = str(row.get("location", "")).lower()
+        country = str(row.get("country_name", "")).lower()
         
-        @st.cache_data(ttl=300)
-        def fetch_all_session_laps(s_key):
-            return get_data("laps", {"session_key": s_key})
+        # Check if any word from location, country, or meeting name appears in query
+        keywords = [w for w in (m_name + " " + loc + " " + country).split() if len(w) > 3 and w not in ["grand", "prix", "formula"]]
+        if any(k in q for k in keywords):
+            matched_meeting = row
+            break
 
-        all_laps_df = fetch_all_session_laps(session_key)
+    if matched_meeting is None:
+        available = ", ".join(meetings_df["location"].dropna().unique().tolist())
+        return f"I spotted the year **{year}**, but I couldn't match a specific Grand Prix in your question. Try mentioning a location like: *{available}*.", None
 
-        if not all_laps_df.empty:
-            csv_data = all_laps_df.to_csv(index=False).encode('utf-8')
-            st.sidebar.download_button(
-                label="📥 Download All Laps (CSV)",
-                data=csv_data,
-                file_name=f"f1_{selected_year}_{selected_meeting_name}_{selected_session_name}_all_laps.csv".lower().replace(" ", "_"),
-                mime="text/csv",
+    meeting_key = matched_meeting["meeting_key"]
+    meeting_title = f"{year} {matched_meeting.get('meeting_name', 'Grand Prix')}"
+
+    # 3. Match Session Type (defaults to Race)
+    sessions_df = get_data("sessions", {"meeting_key": meeting_key})
+    if sessions_df.empty:
+        return f"Found **{meeting_title}**, but no session data is available yet.", None
+
+    target_session = "Race"
+    if "qualifying" in q or "quali" in q:
+        target_session = "Qualifying"
+    elif "sprint shootout" in q or "sprint qualifying" in q:
+        target_session = "Sprint Qualifying"
+    elif "sprint" in q:
+        target_session = "Sprint"
+    elif "practice 1" in q or "fp1" in q:
+        target_session = "Practice 1"
+    elif "practice 2" in q or "fp2" in q:
+        target_session = "Practice 2"
+    elif "practice 3" in q or "fp3" in q:
+        target_session = "Practice 3"
+
+    session_row = sessions_df[sessions_df["session_name"].str.lower() == target_session.lower()]
+    if session_row.empty:
+        session_row = sessions_df.iloc[[-1]] # Fallback to latest session
+    
+    session_key = session_row.iloc[0]["session_key"]
+    session_name = session_row.iloc[0]["session_name"]
+
+    # 4. Match Driver (optional)
+    drivers_df = get_data("drivers", {"session_key": session_key})
+    matched_driver = None
+    if not drivers_df.empty:
+        for _, d_row in drivers_df.iterrows():
+            full_name = str(d_row.get("full_name", "")).lower()
+            last_name = str(d_row.get("last_name", "")).lower()
+            acronym = str(d_row.get("name_acronym", "")).lower()
+            if (last_name and len(last_name) > 2 and last_name in q) or (acronym and re.search(rf"\b{acronym}\b", q)):
+                matched_driver = d_row
+                break
+
+    # 5. Determine Intent & Fetch Data
+    # Intent A: Top Speed / Speed Trap
+    if "speed" in q or "fast" in q and "km" in q:
+        laps_df = get_data("laps", {"session_key": session_key})
+        if laps_df.empty or "st_speed" not in laps_df.columns:
+            return f"Speed trap data isn't available for **{meeting_title} ({session_name})**.", None
+        
+        if matched_driver is not None:
+            d_num = matched_driver["driver_number"]
+            d_laps = laps_df[laps_df["driver_number"] == d_num].dropna(subset=["st_speed"])
+            if d_laps.empty:
+                return f"No speed trap data found for **{matched_driver['full_name']}** in {meeting_title} ({session_name}).", None
+            top_speed = d_laps["st_speed"].max()
+            return f"**{matched_driver['full_name']}** hit a top speed trap of **{top_speed} km/h** during the **{meeting_title} ({session_name})**.", d_laps[["lap_number", "st_speed", "lap_duration"]]
+        else:
+            merged = laps_df.dropna(subset=["st_speed"]).merge(drivers_df[["driver_number", "full_name", "team_name"]], on="driver_number", how="left")
+            leaderboard = merged.groupby(["full_name", "team_name"])["st_speed"].max().reset_index().sort_values(by="st_speed", ascending=False)
+            top = leaderboard.iloc[0]
+            return f"**{top['full_name']}** ({top['team_name']}) recorded the highest speed trap at **{top['st_speed']} km/h** in **{meeting_title} ({session_name})**.", leaderboard
+
+    # Intent B: Pit Stops
+    if "pit" in q:
+        pit_df = get_data("pit", {"session_key": session_key})
+        if pit_df.empty:
+            return f"No pit stop records found for **{meeting_title} ({session_name})**.", None
+        merged = pit_df.merge(drivers_df[["driver_number", "full_name", "team_name"]], on="driver_number", how="left")
+        if matched_driver is not None:
+            d_pits = merged[merged["driver_number"] == matched_driver["driver_number"]]
+            return f"**{matched_driver['full_name']}** made **{len(d_pits)} pit stop(s)** during the **{meeting_title} ({session_name})**.", d_pits[["lap_number", "pit_duration"]]
+        return f"Here are all pit stops recorded during the **{meeting_title} ({session_name})**:", merged[["full_name", "team_name", "lap_number", "pit_duration"]]
+
+    # Intent C: Lap Times (Specific Driver or Overall Fastest Lap)
+    if "lap" in q or "time" in q or "fastest" in q or matched_driver is not None:
+        laps_df = get_data("laps", {"session_key": session_key})
+        if laps_df.empty or "lap_duration" not in laps_df.columns:
+            return f"Lap time data isn't available for **{meeting_title} ({session_name})**.", None
+        
+        valid_laps = laps_df.dropna(subset=["lap_duration"])
+        if matched_driver is not None:
+            d_num = matched_driver["driver_number"]
+            d_laps = valid_laps[valid_laps["driver_number"] == d_num].copy()
+            if d_laps.empty:
+                return f"No valid timed laps found for **{matched_driver['full_name']}** in {meeting_title} ({session_name}).", None
+            best_row = d_laps.loc[d_laps["lap_duration"].idxmin()]
+            d_laps["Formatted Time"] = d_laps["lap_duration"].apply(format_lap_time)
+            return (
+                f"**{matched_driver['full_name']}** completed **{len(d_laps)} timed laps** in the **{meeting_title} ({session_name})**. "
+                f"Their fastest lap was **{format_lap_time(best_row['lap_duration'])}** on Lap {int(best_row['lap_number'])}.",
+                d_laps[["lap_number", "Formatted Time", "duration_sector_1", "duration_sector_2", "duration_sector_3"]]
+            )
+        else:
+            merged = valid_laps.merge(drivers_df[["driver_number", "full_name", "team_name"]], on="driver_number", how="left")
+            best_overall = merged.loc[merged["lap_duration"].idxmin()]
+            leaderboard = merged.groupby(["full_name", "team_name"])["lap_duration"].min().reset_index().sort_values(by="lap_duration")
+            leaderboard["Best Lap"] = leaderboard["lap_duration"].apply(format_lap_time)
+            return (
+                f"The fastest lap of the **{meeting_title} ({session_name})** was set by **{best_overall['full_name']}** "
+                f"with a time of **{format_lap_time(best_overall['lap_duration'])}** on Lap {int(best_overall['lap_number'])}.",
+                leaderboard[["full_name", "team_name", "Best Lap"]]
             )
 
-        # --- DRIVER SELECTION ---
-        drivers_df = get_data("drivers", {"session_key": session_key})
-        if not drivers_df.empty:
-            driver_options = {f"{row.get('full_name', 'Driver')} (#{row.get('driver_number', 0)}) - {row.get('team_name', '')}": row["driver_number"] for _, row in drivers_df.iterrows()}
-            selected_driver_label = st.sidebar.selectbox("Driver", list(driver_options.keys()))
-            driver_number = driver_options[selected_driver_label]
+    # Intent D: Default / Results / Winner / Standings
+    pos_df = get_data("position", {"session_key": session_key})
+    if not pos_df.empty and not drivers_df.empty:
+        pos_df["date"] = pd.to_datetime(pos_df["date"], errors="coerce")
+        latest_pos = pos_df.sort_values("date").groupby("driver_number").last().reset_index()
+        results = latest_pos.merge(drivers_df[["driver_number", "full_name", "team_name"]], on="driver_number", how="left").sort_values(by="position")
+        winner = results.iloc[0]
+        return (
+            f"**{winner['full_name']}** ({winner['team_name']}) finished **P1** in the **{meeting_title} ({session_name})**.",
+            results[["position", "full_name", "team_name"]]
+        )
 
-            # Filter laps for this specific driver
-            driver_laps = all_laps_df[all_laps_df["driver_number"] == driver_number] if not all_laps_df.empty else pd.DataFrame()
+    return f"I found **{meeting_title} ({session_name})**, but couldn't pull the specific stats for that question. Try asking about lap times, speed traps, or race results!", None
 
-            max_lap = int(driver_laps["lap_number"].max()) if not driver_laps.empty and "lap_number" in driver_laps.columns else 20
-            selected_lap = st.sidebar.slider("Select Lap Number", min_value=1, max_value=max_lap, value=min(3, max_lap))
-            
-            # Extract lap times safely
-            date_start, date_end = None, None
-            if not driver_laps.empty and "lap_number" in driver_laps.columns:
-                lap_row = driver_laps[driver_laps["lap_number"] == selected_lap]
-                if not lap_row.empty and "date_start" in lap_row.columns and "date_end" in lap_row.columns:
-                    date_start = lap_row.iloc[0]["date_start"]
-                    date_end = lap_row.iloc[0]["date_end"]
+# --- CHAT INTERFACE ---
+st.title("🏎️ F1 Data Agent")
+st.caption("Ask any question about F1 sessions, drivers, lap times, speeds, or pit stops (2023–2026).")
 
-            # --- TABS FOR VIEWS ---
-            tab1, tab2, tab3 = st.tabs(["🗺️ Track Map", "📊 Speed Trace", "⏱️ Lap Times Table"])
-            
-            # --- TAB 1: TRACK MAP ---
-            with tab1:
-                st.subheader(f"Track Map - Driver #{driver_number} | Lap {selected_lap}")
-                map_color_metric = st.selectbox("Color Map By:", ["speed", "throttle", "brake", "n_gear"], key="map_metric")
-                
-                with st.spinner("Fetching location & telemetry data..."):
-                    params = {"session_key": session_key, "driver_number": driver_number}
-                    if pd.notna(date_start) and pd.notna(date_end):
-                        params["date>"] = date_start
-                        params["date<"] = date_end
-                    
-                    loc_df = get_data("location", params)
-                    car_df = get_data("car_data", params)
-                
-                if not loc_df.empty and not car_df.empty:
-                    loc_df["date"] = pd.to_datetime(loc_df["date"], errors="coerce")
-                    car_df["date"] = pd.to_datetime(car_df["date"], errors="coerce")
-                    loc_df = loc_df.dropna(subset=["date"])
-                    car_df = car_df.dropna(subset=["date"])
-                    
-                    merged_df = pd.merge_asof(
-                        loc_df.sort_values("date"),
-                        car_df.sort_values("date"),
-                        on="date",
-                        direction="nearest",
-                        tolerance=pd.Timedelta("500ms")
-                    ).dropna(subset=["x", "y", map_color_metric])
-                    
-                    if not merged_df.empty:
-                        fig_map = px.scatter(
-                            merged_df,
-                            x="x",
-                            y="y",
-                            color=map_color_metric,
-                            color_continuous_scale="plasma",
-                            title=f"{selected_meeting_name} - Lap {selected_lap} ({map_color_metric.capitalize()})",
-                            labels={"x": "Track X", "y": "Track Y"}
-                        )
-                        fig_map.update_traces(marker=dict(size=4))
-                        fig_map.update_layout(
-                            template="plotly_dark",
-                            xaxis=dict(showgrid=False, zeroline=False, showticklabels=False),
-                            yaxis=dict(showgrid=False, zeroline=False, showticklabels=False),
-                            height=650
-                        )
-                        st.plotly_chart(fig_map, use_container_width=True)
-                    else:
-                        st.warning("Could not match location coordinates with telemetry metrics for this selection.")
-                else:
-                    st.info("ℹ️ Specific lap coordinates are sparse for this lap. Showing general session movement.")
-                    # Ultimate fallback so map never stays blank
-                    fallback_loc = get_data("location", {"session_key": session_key, "driver_number": driver_number})
-                    if not fallback_loc.empty:
-                        fig_fallback = px.scatter(fallback_loc.head(2000), x="x", y="y", title=f"Driver #{driver_number} General Track Trace")
-                        fig_fallback.update_layout(template="plotly_dark", height=650)
-                        st.plotly_chart(fig_fallback, use_container_width=True)
+if "messages" not in st.session_state:
+    st.session_state.messages = [
+        {"role": "assistant", "content": "Ask me anything! For example:\n- *Who won the 2024 Monza race?*\n- *What was Verstappen's fastest lap in 2025 Silverstone qualifying?*\n- *Who had the top speed at Bahrain 2024?*"}
+    ]
 
-            # --- TAB 2: SPEED TRACE ---
-            with tab2:
-                st.subheader(f"Speed Profile - Driver #{driver_number} | Lap {selected_lap}")
-                with st.spinner("Fetching telemetry trace..."):
-                    t_params = {"session_key": session_key, "driver_number": driver_number}
-                    if pd.notna(date_start) and pd.notna(date_end):
-                        t_params["date>"] = date_start
-                        t_params["date<"] = date_end
-                    
-                    lap_telemetry = get_data("car_data", t_params)
-                
-                if not lap_telemetry.empty and "speed" in lap_telemetry.columns:
-                    if len(lap_telemetry) > 5000:
-                        lap_telemetry = lap_telemetry.head(5000)
-                    fig_line = px.line(lap_telemetry, x="date", y="speed", title=f"Speed Trace - Lap {selected_lap}")
-                    fig_line.update_layout(template="plotly_dark", hovermode="x unified")
-                    st.plotly_chart(fig_line, use_container_width=True)
-                else:
-                    st.warning("No high-speed telemetry records found for this specific lap window.")
+for msg in st.session_state.messages:
+    with st.chat_message(msg["role"]):
+        st.markdown(msg["content"])
+        if "data" in msg and msg["data"] is not None:
+            st.dataframe(msg["data"], use_container_width=True, hide_index=True)
 
-            # --- TAB 3: LAP SUMMARY ---
-            with tab3:
-                st.subheader("Driver Lap Summary")
-                if not driver_laps.empty:
-                    display_cols = [col for col in ["lap_number", "lap_duration", "duration_sector_1", "duration_sector_2", "duration_sector_3", "is_pit_out_lap"] if col in driver_laps.columns]
-                    st.dataframe(driver_laps[display_cols], use_container_width=True)
-                else:
-                    st.write("No lap summary available.")
-        else:
-            st.warning("⚠️ No drivers found for this session.")
+if prompt := st.chat_input("Ask about a driver, track, year, or stat..."):
+    st.session_state.messages.append({"role": "user", "content": prompt})
+    with st.chat_message("user"):
+        st.markdown(prompt)
+
+    with st.chat_message("assistant"):
+        with st.spinner("Extracting keywords and checking OpenF1..."):
+            answer_text, result_df = parse_and_answer(prompt)
+            st.markdown(answer_text)
+            if result_df is not None and not result_df.empty:
+                st.dataframe(result_df, use_container_width=True, hide_index=True)
+            st.session_state.messages.append({"role": "assistant", "content": answer_text, "data": result_df})
