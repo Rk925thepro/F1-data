@@ -37,32 +37,47 @@ if not meetings_df.empty:
             selected_driver_label = st.sidebar.selectbox("Driver", list(driver_options.keys()))
             driver_number = driver_options[selected_driver_label]
 
+            # Fetch all laps for this driver
             laps_df = get_data("laps", {"session_key": session_key, "driver_number": driver_number})
+            
             if not laps_df.empty and "lap_number" in laps_df.columns:
-                max_lap = int(laps_df["lap_number"].max())
-                selected_lap = st.slider("Select Lap Number", min_value=1, max_value=max_lap, value=1)
+                # Create tabs to organize telemetry graph and lap table
+                tab1, tab2 = st.tabs(["📊 Speed Telemetry", "⏱️ All Lap Times"])
                 
-                lap_row = laps_df[laps_df["lap_number"] == selected_lap]
-                if not lap_row.empty and "date_start" in lap_row.columns and "date_end" in lap_row.columns:
-                    date_start = lap_row.iloc[0]["date_start"]
-                    date_end = lap_row.iloc[0]["date_end"]
+                with tab1:
+                    max_lap = int(laps_df["lap_number"].max())
+                    selected_lap = st.slider("Select Lap Number", min_value=1, max_value=max_lap, value=min(5, max_lap))
                     
-                    if pd.notna(date_start) and pd.notna(date_end):
-                        telemetry_df = get_data("car_data", {
-                            "session_key": session_key,
-                            "driver_number": driver_number,
-                            "date>": date_start,
-                            "date<": date_end
-                        })
-                        if not telemetry_df.empty and "speed" in telemetry_df.columns:
-                            fig = px.line(telemetry_df, x="date", y="speed", title=f"Speed Trace - Lap {selected_lap}")
-                            fig.update_layout(template="plotly_dark")
-                            st.plotly_chart(fig, use_container_width=True)
+                    lap_row = laps_df[laps_df["lap_number"] == selected_lap]
+                    
+                    if not lap_row.empty and "date_start" in lap_row.columns and "date_end" in lap_row.columns:
+                        date_start = lap_row.iloc[0]["date_start"]
+                        date_end = lap_row.iloc[0]["date_end"]
+                        
+                        if pd.notna(date_start) and pd.notna(date_end):
+                            with st.spinner("Fetching telemetry from OpenF1..."):
+                                telemetry_df = get_data("car_data", {
+                                    "session_key": session_key,
+                                    "driver_number": driver_number,
+                                    "date>": date_start,
+                                    "date<": date_end
+                                })
+                            
+                            if not telemetry_df.empty and "speed" in telemetry_df.columns:
+                                fig = px.line(telemetry_df, x="date", y="speed", title=f"Speed Trace - Lap {selected_lap}")
+                                fig.update_layout(template="plotly_dark", hovermode="x unified")
+                                st.plotly_chart(fig, use_container_width=True)
+                            else:
+                                st.info("ℹ️ Telemetry data is sparse or missing for this specific lap. Try another lap number.")
                         else:
-                            st.info("ℹ️ Telemetry data isn't available for this specific lap. Try sliding to a different lap number (like a flying lap in qualifying or a standard race lap).")
+                            st.warning("⚠️ This lap has incomplete timestamps. Try switching to a flying lap (e.g., laps 3 through 15).")
                     else:
-                        st.warning("⚠️ Lap start/end times are missing for this lap. Try selecting another lap.")
-                else:
-                    st.warning("⚠️ Could not find timestamp columns for this lap number.")
+                        st.warning("⚠️ Timestamp data is unavailable for this lap number.")
+                
+                with tab2:
+                    st.subheader("Driver Lap Summary")
+                    # Clean up table columns if they exist
+                    display_cols = [col for col in ["lap_number", "lap_duration", "duration_sector_1", "duration_sector_2", "duration_sector_3", "is_pit_out_lap"] if col in laps_df.columns]
+                    st.dataframe(laps_df[display_cols], use_container_width=True)
             else:
                 st.warning("⚠️ No lap data available for this driver in this session.")
