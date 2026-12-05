@@ -3,7 +3,7 @@ import requests
 import pandas as pd
 import plotly.express as px
 
-st.set_page_config(page_title="F1 Telemetry Explorer", layout="wide")
+st.set_page_config(page_title="F1 Telemetry & Track Maps", layout="wide")
 BASE_URL = "https://api.openf1.org/v1"
 
 @st.cache_data(ttl=3600)
@@ -15,7 +15,7 @@ def get_data(endpoint, params=None):
             return pd.DataFrame(data)
     return pd.DataFrame()
 
-st.title("🏎️ F1 OpenF1 Data & Graph Generator")
+st.title("🏎️ F1 OpenF1 Track Maps & Telemetry Analyzer")
 
 # --- SIDEBAR CONFIGURATION ---
 selected_year = st.sidebar.selectbox("Year", [2026, 2025, 2024, 2023], index=1)
@@ -32,13 +32,12 @@ if not meetings_df.empty:
         selected_session_name = st.sidebar.selectbox("Session Type", list(session_options.keys()))
         session_key = session_options[selected_session_name]
 
-        # --- DOWNLOAD ALL LAP TIMES FOR THE SESSION ---
+        # --- EXPORT ALL LAPS CSV ---
         st.sidebar.markdown("---")
         st.sidebar.subheader("📥 Export Session Data")
         
         @st.cache_data(ttl=300)
         def fetch_all_session_laps(s_key):
-            # Fetching all laps for the session key without filtering by driver_number gets everyone
             return get_data("laps", {"session_key": s_key})
 
         all_laps_df = fetch_all_session_laps(session_key)
@@ -51,61 +50,84 @@ if not meetings_df.empty:
                 file_name=f"f1_{selected_year}_{selected_meeting_name}_{selected_session_name}_all_laps.csv".lower().replace(" ", "_"),
                 mime="text/csv",
             )
-        else:
-            st.sidebar.info("Loading session laps for export...")
 
-        # --- DRIVER SELECTION & TELEMETRY ---
+        # --- DRIVER SELECTION ---
         drivers_df = get_data("drivers", {"session_key": session_key})
         if not drivers_df.empty:
             driver_options = {f"{row.get('full_name', 'Driver')} (#{row.get('driver_number', 0)}) - {row.get('team_name', '')}": row["driver_number"] for _, row in drivers_df.iterrows()}
             selected_driver_label = st.sidebar.selectbox("Driver", list(driver_options.keys()))
             driver_number = driver_options[selected_driver_label]
 
-            tab1, tab2 = st.tabs(["📊 Speed Telemetry", "⏱️ Driver Lap Summary"])
+            # --- TABS FOR DIFFERENT VIEWS ---
+            tab1, tab2, tab3 = st.tabs(["🗺️ Track Map (Speed/Throttle/Brake)", "📊 Speed Telemetry Trace", "⏱️ Lap Times Table"])
             
+            # --- TAB 1: TRACK MAP VISUALIZER ---
             with tab1:
-                driver_laps = all_laps_df[all_laps_df["driver_number"] == driver_number] if not all_laps_df.empty else pd.DataFrame()
-                max_lap = int(driver_laps["lap_number"].max()) if not driver_laps.empty and "lap_number" in driver_laps.columns else 20
-                selected_lap = st.slider("Select Lap Number", min_value=1, max_value=max_lap, value=min(3, max_lap))
+                st.subheader(f"Track Map Visualizer - #{driver_number} ({selected_session_name})")
                 
-                with st.spinner("Fetching car telemetry data from OpenF1..."):
-                    telemetry_df = pd.DataFrame()
-                    if not driver_laps.empty and "lap_number" in driver_laps.columns:
-                        lap_row = driver_laps[driver_laps["lap_number"] == selected_lap]
-                        if not lap_row.empty and "date_start" in lap_row.columns and "date_end" in lap_row.columns:
-                            d_start = lap_row.iloc[0]["date_start"]
-                            d_end = lap_row.iloc[0]["date_end"]
-                            if pd.notna(d_start) and pd.notna(d_end):
-                                telemetry_df = get_data("car_data", {
-                                    "session_key": session_key,
-                                    "driver_number": driver_number,
-                                    "date>": d_start,
-                                    "date<": d_end
-                                })
-                    
-                    if telemetry_df.empty:
-                        telemetry_df = get_data("car_data", {
-                            "session_key": session_key,
-                            "driver_number": driver_number
-                        })
+                # Metric selector for the map
+                map_color_metric = st.selectbox("Color Map By:", ["speed", "throttle", "brake", "n_gear"])
                 
-                if not telemetry_df.empty and "speed" in telemetry_df.columns:
-                    if len(telemetry_df) > 5000:
-                        telemetry_df = telemetry_df.head(5000)
-                        st.info("ℹ️ Displaying telemetry data stream sample for this session.")
+                with st.spinner("Fetching track location and telemetry data..."):
+                    # Fetch location coordinates and car telemetry
+                    loc_df = get_data("location", {"session_key": session_key, "driver_number": driver_number})
+                    car_df = get_data("car_data", {"session_key": session_key, "driver_number": driver_number})
+                
+                if not loc_df.empty and not car_df.empty:
+                    # Clean/merge timestamps to align location coordinates with telemetry metrics
+                    loc_df["date"] = pd.to_datetime(loc_df["date"])
+                    car_df["date"] = pd.to_datetime(car_df["date"])
                     
-                    fig = px.line(telemetry_df, x="date", y="speed", title=f"Speed Trace - Driver #{driver_number} (Lap {selected_lap})")
-                    fig.update_layout(template="plotly_dark", hovermode="x unified")
-                    st.plotly_chart(fig, use_container_width=True)
+                    # Merge nearest timestamp values
+                    merged_df = pd.merge_asof(
+                        loc_df.sort_values("date"),
+                        car_df.sort_values("date"),
+                        on="date",
+                        direction="nearest",
+                        tolerance=pd.Timedelta("500ms")
+                    ).dropna(subset=["x", "y", map_color_metric])
+                    
+                    if not merged_df.empty:
+                        fig_map = px.scatter(
+                            merged_df,
+                            x="x",
+                            y="y",
+                            color=map_color_metric,
+                            color_continuous_scale="plasma",
+                            title=f"{selected_meeting_name} - Driver #{driver_number} Track Map ({map_color_metric.capitalize()})",
+                            labels={"x": "Track X", "y": "Track Y"}
+                        )
+                        fig_map.update_traces(marker=dict(size=4))
+                        fig_map.update_layout(
+                            template="plotly_dark",
+                            xaxis=dict(showgrid=False, zeroline=False, showticklabels=False),
+                            yaxis=dict(showgrid=False, zeroline=False, showticklabels=False),
+                            height=700
+                        )
+                        st.plotly_chart(fig_map, use_container_width=True)
+                    else:
+                        st.warning("Could not match location coordinates with telemetry metrics for this session.")
                 else:
-                    st.warning("⚠️ No high-speed telemetry records found for this session/driver combination.")
-            
+                    st.warning("Location or telemetry data is currently unavailable for this driver/session.")
+
+            # --- TAB 2: TELEMETRY TRACE ---
             with tab2:
+                st.subheader(f"Speed Trace Graph - #{driver_number}")
+                car_telemetry = get_data("car_data", {"session_key": session_key, "driver_number": driver_number})
+                if not car_telemetry.empty and "speed" in car_telemetry.columns:
+                    if len(car_telemetry) > 5000:
+                        car_telemetry = car_telemetry.head(5000)
+                    fig_line = px.line(car_telemetry, x="date", y="speed", title=f"Speed Profile - Driver #{driver_number}")
+                    fig_line.update_layout(template="plotly_dark", hovermode="x unified")
+                    st.plotly_chart(fig_line, use_container_width=True)
+                else:
+                    st.warning("Telemetry time-series data unavailable.")
+
+            # --- TAB 3: LAP TIMES ---
+            with tab3:
                 st.subheader("All Driver Laps Summary")
                 if not all_laps_df.empty:
                     display_cols = [col for col in ["driver_number", "lap_number", "lap_duration", "duration_sector_1", "duration_sector_2", "duration_sector_3", "is_pit_out_lap"] if col in all_laps_df.columns]
                     st.dataframe(all_laps_df[display_cols], use_container_width=True)
                 else:
                     st.write("No lap summary available.")
-        else:
-            st.warning("⚠️ No drivers found for this session.")
