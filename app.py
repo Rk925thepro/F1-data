@@ -3,7 +3,7 @@ import requests
 import pandas as pd
 import plotly.express as px
 
-st.set_page_config(page_title="F1 Telemetry & Track Maps", layout="wide")
+st.set_page_config(page_title="F1 Track Maps & Telemetry Explorer", layout="wide")
 BASE_URL = "https://api.openf1.org/v1"
 
 @st.cache_data(ttl=3600)
@@ -59,60 +59,61 @@ if not meetings_df.empty:
             driver_number = driver_options[selected_driver_label]
 
             # --- TABS FOR DIFFERENT VIEWS ---
-            tab1, tab2, tab3 = st.tabs(["🗺️ Track Map (Speed/Throttle/Brake)", "📊 Speed Telemetry Trace", "⏱️ Lap Times Table"])
+            tab1, tab2, tab3 = st.tabs(["🗺️ Track Map Visualizer", "📊 Speed Telemetry Trace", "⏱️ Lap Times Table"])
             
             # --- TAB 1: TRACK MAP VISUALIZER ---
             with tab1:
                 st.subheader(f"Track Map Visualizer - #{driver_number} ({selected_session_name})")
                 
-                # Metric selector for the map
                 map_color_metric = st.selectbox("Color Map By:", ["speed", "throttle", "brake", "n_gear"])
                 
                 with st.spinner("Fetching track location and telemetry data..."):
-                    # Fetch location coordinates and car telemetry
                     loc_df = get_data("location", {"session_key": session_key, "driver_number": driver_number})
                     car_df = get_data("car_data", {"session_key": session_key, "driver_number": driver_number})
                 
-                if not loc_df.empty and not car_df.empty:
-                    # Clean/merge timestamps to align location coordinates with telemetry metrics
-                    loc_df["date"] = pd.to_datetime(loc_df["date"])
-                    car_df["date"] = pd.to_datetime(car_df["date"])
+                if not loc_df.empty and not car_df.empty and "date" in loc_df.columns and "date" in car_df.columns:
+                    loc_df["date"] = pd.to_datetime(loc_df["date"], errors="coerce")
+                    car_df["date"] = pd.to_datetime(car_df["date"], errors="coerce")
+                    loc_df = loc_df.dropna(subset=["date"])
+                    car_df = car_df.dropna(subset=["date"])
                     
-                    # Merge nearest timestamp values
-                    merged_df = pd.merge_asof(
-                        loc_df.sort_values("date"),
-                        car_df.sort_values("date"),
-                        on="date",
-                        direction="nearest",
-                        tolerance=pd.Timedelta("500ms")
-                    ).dropna(subset=["x", "y", map_color_metric])
-                    
-                    if not merged_df.empty:
-                        fig_map = px.scatter(
-                            merged_df,
-                            x="x",
-                            y="y",
-                            color=map_color_metric,
-                            color_continuous_scale="plasma",
-                            title=f"{selected_meeting_name} - Driver #{driver_number} Track Map ({map_color_metric.capitalize()})",
-                            labels={"x": "Track X", "y": "Track Y"}
-                        )
-                        fig_map.update_traces(marker=dict(size=4))
-                        fig_map.update_layout(
-                            template="plotly_dark",
-                            xaxis=dict(showgrid=False, zeroline=False, showticklabels=False),
-                            yaxis=dict(showgrid=False, zeroline=False, showticklabels=False),
-                            height=700
-                        )
-                        st.plotly_chart(fig_map, use_container_width=True)
+                    if not loc_df.empty and not car_df.empty:
+                        merged_df = pd.merge_asof(
+                            loc_df.sort_values("date"),
+                            car_df.sort_values("date"),
+                            on="date",
+                            direction="nearest",
+                            tolerance=pd.Timedelta("500ms")
+                        ).dropna(subset=["x", "y", map_color_metric])
+                        
+                        if not merged_df.empty:
+                            fig_map = px.scatter(
+                                merged_df,
+                                x="x",
+                                y="y",
+                                color=map_color_metric,
+                                color_continuous_scale="plasma",
+                                title=f"{selected_meeting_name} - Driver #{driver_number} Track Map ({map_color_metric.capitalize()})",
+                                labels={"x": "Track X", "y": "Track Y"}
+                            )
+                            fig_map.update_traces(marker=dict(size=4))
+                            fig_map.update_layout(
+                                template="plotly_dark",
+                                xaxis=dict(showgrid=False, zeroline=False, showticklabels=False),
+                                yaxis=dict(showgrid=False, zeroline=False, showticklabels=False),
+                                height=700
+                            )
+                            st.plotly_chart(fig_map, use_container_width=True)
+                        else:
+                            st.warning("Could not match location coordinates with telemetry metrics for this session.")
                     else:
-                        st.warning("Could not match location coordinates with telemetry metrics for this session.")
+                        st.warning("Date formatting resulted in empty datasets.")
                 else:
                     st.warning("Location or telemetry data is currently unavailable for this driver/session.")
 
             # --- TAB 2: TELEMETRY TRACE ---
             with tab2:
-                st.subheader(f"Speed Trace Graph - #{driver_number}")
+                st.subheader(f"Speed Trace Graph - Driver #{driver_number}")
                 car_telemetry = get_data("car_data", {"session_key": session_key, "driver_number": driver_number})
                 if not car_telemetry.empty and "speed" in car_telemetry.columns:
                     if len(car_telemetry) > 5000:
