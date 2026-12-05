@@ -59,10 +59,10 @@ if not meetings_df.empty:
                             fig.update_layout(template="plotly_dark")
                             st.plotly_chart(fig, use_container_width=True)
                         else:
-                            st.info("No high-speed telemetry found for this specific lap window.")
+                            st.info("ℹ️ Telemetry data isn't available for this specific lap. Try sliding to a different lap number (like a flying lap in qualifying or a standard race lap).")
                     else:
-                        st.warning("Lap timestamp information is missing for this selection.")
+                        st.warning("⚠️ Lap start/end times are missing for this lap. Try selecting another lap.")
                 else:
-                    st.warning("Could not find start/end times for this lap number.")
+                    st.warning("⚠️ Could not find timestamp columns for this lap number.")
             else:
-                st.warning("No lap data available for this driver in this session.")
+                st.warning("⚠️ No lap data available for this driver in this session.")
