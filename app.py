@@ -1,4 +1,3 @@
-%%writefile app.py
 import streamlit as st
 import requests
 import pandas as pd
@@ -16,7 +15,6 @@ def get_data(endpoint, params=None):
 
 st.title("🏎️ F1 OpenF1 Data & Graph Generator")
 
-# Sidebar inputs
 selected_year = st.sidebar.selectbox("Year", [2026, 2025, 2024, 2023], index=1)
 meetings_df = get_data("meetings", {"year": selected_year})
 
@@ -37,7 +35,6 @@ if not meetings_df.empty:
             selected_driver_label = st.sidebar.selectbox("Driver", list(driver_options.keys()))
             driver_number = driver_options[selected_driver_label]
 
-            # Telemetry tab
             laps_df = get_data("laps", {"session_key": session_key, "driver_number": driver_number})
             if not laps_df.empty:
                 max_lap = int(laps_df["lap_number"].max())
