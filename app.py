@@ -40,44 +40,53 @@ if not meetings_df.empty:
             # Fetch all laps for this driver
             laps_df = get_data("laps", {"session_key": session_key, "driver_number": driver_number})
             
-            if not laps_df.empty and "lap_number" in laps_df.columns:
-                # Create tabs to organize telemetry graph and lap table
-                tab1, tab2 = st.tabs(["📊 Speed Telemetry", "⏱️ All Lap Times"])
+            tab1, tab2 = st.tabs(["📊 Speed Telemetry", "⏱️ All Lap Times"])
+            
+            with tab1:
+                max_lap = int(laps_df["lap_number"].max()) if not laps_df.empty and "lap_number" in laps_df.columns else 20
+                selected_lap = st.slider("Select Lap Number", min_value=1, max_value=max_lap, value=min(3, max_lap))
                 
-                with tab1:
-                    max_lap = int(laps_df["lap_number"].max())
-                    selected_lap = st.slider("Select Lap Number", min_value=1, max_value=max_lap, value=min(5, max_lap))
-                    
-                    lap_row = laps_df[laps_df["lap_number"] == selected_lap]
-                    
-                    if not lap_row.empty and "date_start" in lap_row.columns and "date_end" in lap_row.columns:
-                        date_start = lap_row.iloc[0]["date_start"]
-                        date_end = lap_row.iloc[0]["date_end"]
-                        
-                        if pd.notna(date_start) and pd.notna(date_end):
-                            with st.spinner("Fetching telemetry from OpenF1..."):
+                with st.spinner("Fetching car telemetry data from OpenF1..."):
+                    # Try fetching with lap timestamps first if available
+                    telemetry_df = pd.DataFrame()
+                    if not laps_df.empty and "lap_number" in laps_df.columns:
+                        lap_row = laps_df[laps_df["lap_number"] == selected_lap]
+                        if not lap_row.empty and "date_start" in lap_row.columns and "date_end" in lap_row.columns:
+                            d_start = lap_row.iloc[0]["date_start"]
+                            d_end = lap_row.iloc[0]["date_end"]
+                            if pd.notna(d_start) and pd.notna(d_end):
                                 telemetry_df = get_data("car_data", {
                                     "session_key": session_key,
                                     "driver_number": driver_number,
-                                    "date>": date_start,
-                                    "date<": date_end
+                                    "date>": d_start,
+                                    "date<": d_end
                                 })
-                            
-                            if not telemetry_df.empty and "speed" in telemetry_df.columns:
-                                fig = px.line(telemetry_df, x="date", y="speed", title=f"Speed Trace - Lap {selected_lap}")
-                                fig.update_layout(template="plotly_dark", hovermode="x unified")
-                                st.plotly_chart(fig, use_container_width=True)
-                            else:
-                                st.info("ℹ️ Telemetry data is sparse or missing for this specific lap. Try another lap number.")
-                        else:
-                            st.warning("⚠️ This lap has incomplete timestamps. Try switching to a flying lap (e.g., laps 3 through 15).")
-                    else:
-                        st.warning("⚠️ Timestamp data is unavailable for this lap number.")
+                    
+                    # Fallback: If lap timestamps were missing, pull general driver telemetry for the session
+                    if telemetry_df.empty:
+                        telemetry_df = get_data("car_data", {
+                            "session_key": session_key,
+                            "driver_number": driver_number
+                        })
                 
-                with tab2:
-                    st.subheader("Driver Lap Summary")
-                    # Clean up table columns if they exist
+                if not telemetry_df.empty and "speed" in telemetry_df.columns:
+                    # If we pulled the whole session, slice a sample window so the graph renders quickly and clearly
+                    if len(telemetry_df) > 5000:
+                        telemetry_df = telemetry_df.head(5000)
+                        st.info("ℹ️ Displaying telemetry data stream sample for this session.")
+                    
+                    fig = px.line(telemetry_df, x="date", y="speed", title=f"Speed Trace - Driver #{driver_number}")
+                    fig.update_layout(template="plotly_dark", hovermode="x unified")
+                    st.plotly_chart(fig, use_container_width=True)
+                else:
+                    st.warning("⚠️ No high-speed telemetry records found for this session/driver combination.")
+            
+            with tab2:
+                st.subheader("Driver Lap Summary")
+                if not laps_df.empty:
                     display_cols = [col for col in ["lap_number", "lap_duration", "duration_sector_1", "duration_sector_2", "duration_sector_3", "is_pit_out_lap"] if col in laps_df.columns]
                     st.dataframe(laps_df[display_cols], use_container_width=True)
-            else:
-                st.warning("⚠️ No lap data available for this driver in this session.")
+                else:
+                    st.write("No lap summary available.")
+        else:
+            st.warning("⚠️ No drivers found for this session.")
